@@ -906,6 +906,13 @@ class HrLeave(models.Model):
             else:
                 leave.work_entry_type_increases_duration = ''
 
+    def _get_hourly_days(self, calendar, work_time_per_day_list):
+        return float_round(sum(
+            day_hours / day_work_hours
+            for day, day_hours in work_time_per_day_list
+            if (day_work_hours := sum(calendar.attendance_ids._filter_by_date(day, lambda a: a._is_work_period()).mapped('duration_hours')))
+        ), precision_rounding=0.001)
+
     def _get_durations(self, check_work_entry_type=True, resource_calendar=None, additional_domain=None):
         """Compute the duration of the requests without assigning the fields.
 
@@ -1027,6 +1034,8 @@ class HrLeave(models.Model):
                     if not calendar._is_flexible():
                         # Identify workin days
                         work_time_per_day_list = work_time_per_day_mapped[leave.date_from, leave.date_to, include_public, calendar, leave.work_entry_type_id.allow_request_on_top][leave.employee_id.id]
+                        if leave.work_entry_type_request_unit == 'hour':
+                            days = leave._get_hourly_days(calendar, work_time_per_day_list)
                         working_dates = {interval[0] for interval in work_time_per_day_list}
 
                         total_dates = {
@@ -1127,6 +1136,9 @@ class HrLeave(models.Model):
                 if (hours, days) == (0, 0) and leave.work_entry_type_id.count_as == "working_time":
                     # an end on the last microsecond of a day is that day's end
                     hours = ceil((leave.date_to - leave.date_from).total_seconds()) / 3600
+                if leave.work_entry_type_request_unit == 'hour' and calendar and not calendar._is_flexible():
+                    work_time_per_day_list = work_time_per_day_mapped[leave.date_from, leave.date_to, leave.work_entry_type_id.include_public_holidays_in_duration, calendar, leave.work_entry_type_id.allow_request_on_top][leave.employee_id.id]
+                    days = leave._get_hourly_days(calendar, work_time_per_day_list)
             # The calendar days branch already returns a final duration, it must not be rounded again.
             if not is_calendar_days:
                 if leave.work_entry_type_request_unit == 'day' and check_work_entry_type:
@@ -1809,10 +1821,11 @@ class HrLeave(models.Model):
         """Write on time off requests, keeping their resource leave in sync.
 
         Changing the state checks :meth:`_check_approval_update`. Leaving the ``'validate'``
-        state removes the resource leave and reverses the time rule allocation credits; changing
-        the dates or the type of a validated request amends its resource leave
-        (:meth:`_amend_resource_leave_dates`). Users who are not officers cannot modify started
-        or cancelled requests.
+        state removes the resource leave and reverses the time rule allocation credits. Changing
+        the dates or the employee of a validated request also reverses them, unless the context
+        has ``skip_time_rules``, as the time rules give them again. Changing the dates or the type
+        of a validated request amends its resource leave (:meth:`_amend_resource_leave_dates`).
+        Users who are not officers cannot modify started or cancelled requests.
         """
         values = vals
         is_officer = self.env.user.has_group('hr_holidays.group_hr_holidays_user') or self.env.is_superuser()
@@ -1829,6 +1842,14 @@ class HrLeave(models.Model):
         if validated_leaves and state_invalidated:
             validated_leaves._remove_resource_leave()
             # Preserve allocation reversal logic from existing codebase
+            self.env['hr.time.rule']._reverse_allocation_credits('hr.leave', validated_leaves.ids)
+        elif (
+            validated_leaves
+            and not self.env.context.get('skip_time_rules')
+            and {'date_from', 'date_to', 'employee_id'} & values.keys()
+        ):
+            # The time rules run again on the new dates or employee. Reverse the credits first,
+            # so that only the credits of the new values remain.
             self.env['hr.time.rule']._reverse_allocation_credits('hr.leave', validated_leaves.ids)
 
         employee_id = values.get('employee_id', False)
